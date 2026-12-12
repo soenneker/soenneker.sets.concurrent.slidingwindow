@@ -18,6 +18,17 @@ public sealed class SlidingWindowConcurrentSetTests : UnitTest
     }
 
     [Test]
+    public void Values_reflects_changes_before_enumeration()
+    {
+        using var set = CreateSet<int>();
+        set.TryAdd(1);
+        var view = set.Values;
+        set.TryRemove(1);
+        set.TryAdd(2);
+        view.Should().Equal(2);
+    }
+
+    [Test]
     public void Constructor_ThrowsOnZeroWindow()
     {
         Func<SlidingWindowConcurrentSet<int>> act = () => new SlidingWindowConcurrentSet<int>(TimeSpan.Zero, TimeSpan.FromSeconds(1));
@@ -228,7 +239,23 @@ public sealed class SlidingWindowConcurrentSetTests : UnitTest
 
         await Task.Delay(300, cancellationToken);
         set.Contains(42).Should().BeFalse();
-        // Count may lag behind Contains until rotation runs; item is no longer in the window
+        set.Count.Should().Be(0);
+    }
+
+    [Test]
+    public async Task Writers_during_rotation_leave_no_stale_entries(CancellationToken cancellationToken)
+    {
+        await using var set = CreateSet<int>(TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(10));
+        for (int round = 0; round < 10; round++)
+        {
+            Parallel.For(0, 1000, i => set.TryAdd(i + round * 1000));
+            await Task.Delay(10, cancellationToken);
+        }
+
+        for (int i = 0; i < 100 && set.Count != 0; i++)
+            await Task.Delay(10, cancellationToken);
+
+        set.Count.Should().Be(0);
     }
 
     [Test]

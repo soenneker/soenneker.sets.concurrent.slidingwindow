@@ -16,7 +16,9 @@ namespace Soenneker.Sets.Concurrent.SlidingWindow;
 public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<T> where T : notnull
 {
     private readonly ConcurrentDictionary<T, long> _index;
-    private readonly ConcurrentQueue<T>?[] _buckets;
+    private readonly Queue<T>?[] _buckets;
+    private readonly object _rotationGate = new();
+    private Queue<T>? _spareBucket;
 
     private readonly int _bucketCount;
     private readonly PeriodicTimer _timer;
@@ -39,7 +41,7 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
         if (_bucketCount < 2)
             _bucketCount = 2;
 
-        _buckets = new ConcurrentQueue<T>?[_bucketCount];
+        _buckets = new Queue<T>?[_bucketCount];
 
         int concurrencyLevel = Math.Max(2, Environment.ProcessorCount);
 
@@ -53,46 +55,52 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
 
     public int Count => _index.Count;
 
-    public IEnumerable<T> Values => _index.Keys;
+    public IEnumerable<T> Values
+    {
+        get
+        {
+            foreach (var entry in _index)
+                yield return entry.Key;
+        }
+    }
 
     public bool TryAdd(T value)
     {
         ThrowIfDisposed();
 
-        long currentId = _currentBucketId.Read();
-        bool added;
+        // Repeated hits in the current slice need no queue mutation.
+        if (_index.TryGetValue(value, out long observed) && observed == _currentBucketId.Read())
+            return false;
 
-        while (true)
+        lock (_rotationGate)
         {
-            if (_index.TryGetValue(value, out long previousId))
+            long currentId = _currentBucketId.Read();
+            bool added;
+            while (true)
             {
-                if (previousId == currentId)
-                    return false;
+                if (_index.TryGetValue(value, out long previousId))
+                {
+                    if (previousId == currentId)
+                        return false;
 
-                if (!_index.TryUpdate(value, currentId, previousId))
-                    continue;
+                    if (!_index.TryUpdate(value, currentId, previousId))
+                        continue;
 
-                added = false;
-                break;
+                    added = false;
+                    break;
+                }
+
+                if (_index.TryAdd(value, currentId))
+                {
+                    added = true;
+                    break;
+                }
             }
 
-            if (!_index.TryAdd(value, currentId))
-                continue;
-
-            added = true;
-            break;
+            int slot = (int)(currentId % _bucketCount);
+            (_buckets[slot] ??= new Queue<T>()).Enqueue(value);
+            return added;
         }
-
-        var slot = (int)(currentId % _bucketCount);
-        ConcurrentQueue<T>? bucket = Volatile.Read(ref _buckets[slot]);
-        if (bucket is null)
-        {
-            var created = new ConcurrentQueue<T>();
-            bucket = Interlocked.CompareExchange(ref _buckets[slot], created, null) ?? created;
-        }
-
-        bucket.Enqueue(value);
-        return added;
     }
 
     public bool Contains(T value)
@@ -131,23 +139,30 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
 
     private void Rotate()
     {
-        // Move to the next slice id (this is the *current* slice id after the increment)
-        long current = _currentBucketId.Increment();
+        Queue<T>? queue;
+        long expiring;
+        lock (_rotationGate)
+        {
+            // Detach the old queue before a writer can publish into the reused slot.
+            long current = _currentBucketId.Increment();
+            expiring = current - _bucketCount;
+            int slot = (int)(current % _bucketCount);
+            queue = _buckets[slot];
+            _buckets[slot] = _spareBucket;
+            _spareBucket = null;
+        }
 
-        // This slot is being reused; it corresponds to the slice that fell out of the window.
-        long expiring = current - _bucketCount;
-        var slot = (int)(current % _bucketCount);
-
-        ConcurrentQueue<T>? queue = Volatile.Read(ref _buckets[slot]);
         if (queue is null)
             return;
 
         while (queue.TryDequeue(out T? value))
         {
             // Only remove if it still points to the expiring slice.
-            if (_index.TryGetValue(value, out long lastId) && lastId == expiring)
-                _index.TryRemove(new KeyValuePair<T, long>(value, lastId));
+            _index.TryRemove(new KeyValuePair<T, long>(value, expiring));
         }
+
+        // Only the timer pump accesses the spare, after all old entries are drained.
+        _spareBucket = queue;
     }
 
     private void ThrowIfDisposed()
