@@ -22,7 +22,6 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
 
     private readonly int _bucketCount;
     private readonly PeriodicTimer _timer;
-    private readonly CancellationTokenSource _cts = new();
 
     private AtomicLong _currentBucketId;
     private readonly Task _pump;
@@ -69,7 +68,8 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
         ThrowIfDisposed();
 
         // Repeated hits in the current slice need no queue mutation.
-        if (_index.TryGetValue(value, out long observed) && observed == _currentBucketId.Read())
+        bool found = _index.TryGetValue(value, out long observed);
+        if (found && observed == _currentBucketId.Read())
             return false;
 
         lock (_rotationGate)
@@ -78,23 +78,23 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
             bool added;
             while (true)
             {
-                if (_index.TryGetValue(value, out long previousId))
-                {
-                    if (previousId == currentId)
-                        return false;
-
-                    if (!_index.TryUpdate(value, currentId, previousId))
-                        continue;
-
-                    added = false;
-                    break;
-                }
-
-                if (_index.TryAdd(value, currentId))
+                if (!found && _index.TryAdd(value, currentId))
                 {
                     added = true;
                     break;
                 }
+
+                if (found && observed == currentId)
+                    return false;
+
+                if (found && _index.TryUpdate(value, currentId, observed))
+                {
+                    added = false;
+                    break;
+                }
+
+                // Another writer or the expiry pump changed the observed entry.
+                found = _index.TryGetValue(value, out observed);
             }
 
             int slot = (int)(currentId % _bucketCount);
@@ -124,17 +124,8 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
 
     private async Task Pump()
     {
-        try
-        {
-            while (await _timer.WaitForNextTickAsync(_cts.Token).NoSync())
-            {
-                Rotate();
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // expected on dispose
-        }
+        while (await _timer.WaitForNextTickAsync().NoSync())
+            Rotate();
     }
 
     private void Rotate()
@@ -179,9 +170,7 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
         if (!_disposed.TrySetTrue())
             return;
 
-        _cts.Cancel();
         _timer.Dispose();
-        _cts.Dispose();
     }
 
     /// <summary>
@@ -193,17 +182,8 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
         if (!_disposed.TrySetTrue())
             return;
 
-        await _cts.CancelAsync().NoSync();
+        // Disposing the timer also completes any pending tick with false.
         _timer.Dispose();
-
-        try
-        {
-            await _pump.NoSync();
-        }
-        catch (OperationCanceledException)
-        {
-        }
-
-        _cts.Dispose();
+        await _pump.NoSync();
     }
 }
