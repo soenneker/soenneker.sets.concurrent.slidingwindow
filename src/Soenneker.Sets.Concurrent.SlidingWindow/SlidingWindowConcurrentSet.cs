@@ -117,7 +117,7 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
     public bool TryRemove(T value)
     {
         ThrowIfDisposed();
-        return _index.TryRemove(value, out _);
+        return _index.ContainsKey(value) && _index.TryRemove(value, out _);
     }
 
     public T[] ToArray() => _index.Keys.ToArray();
