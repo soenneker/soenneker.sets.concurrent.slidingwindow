@@ -48,7 +48,7 @@
     <ItemGroup>
       <PackageReference Include="Soenneker.Atomics.Longs" Version="11.0.44" />
       <PackageReference Include="Soenneker.Atomics.ValueBools" Version="11.0.62" />
-      <PackageReference Include="Soenneker.Extensions.Task" Version="11.0.150" />
+      <PackageReference Include="Soenneker.Extensions.Task" Version="11.0.151" />
       <PackageReference Include="Soenneker.Extensions.ValueTask" Version="11.0.143" />
     </ItemGroup>
 </Project>
