@@ -18,6 +18,24 @@ public sealed class SlidingWindowConcurrentSetTests : UnitTest
     }
 
     [Test]
+    public void Empty_view_observes_first_insert_and_misses_validate_null()
+    {
+        using var set = new SlidingWindowConcurrentSet<string>(TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(1),
+            comparer: StringComparer.OrdinalIgnoreCase);
+        var view = set.Values;
+        view.Should().BeEmpty();
+        set.TryRemove("missing").Should().BeFalse();
+        Action contains = () => set.Contains(null!);
+        Action remove = () => set.TryRemove(null!);
+        contains.Should().Throw<ArgumentNullException>();
+        remove.Should().Throw<ArgumentNullException>();
+
+        set.TryAdd("first").Should().BeTrue();
+        set.TryAdd("FIRST").Should().BeFalse();
+        view.Should().Equal("first");
+    }
+
+    [Test]
     public void Values_reflects_changes_before_enumeration()
     {
         using var set = CreateSet<int>();

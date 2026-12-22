@@ -15,9 +15,10 @@ namespace Soenneker.Sets.Concurrent.SlidingWindow;
 /// <inheritdoc cref="ISlidingWindowConcurrentSet{T}"/>
 public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<T> where T : notnull
 {
-    private readonly ConcurrentDictionary<T, long> _index;
+    private volatile ConcurrentDictionary<T, long>? _index;
+    private readonly IEqualityComparer<T>? _comparer;
+    private readonly int _capacity;
     private readonly Queue<T>?[] _buckets;
-    private readonly object _rotationGate = new();
     private Queue<T>? _spareBucket;
 
     private readonly int _bucketCount;
@@ -42,23 +43,24 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
 
         _buckets = new Queue<T>?[_bucketCount];
 
-        int concurrencyLevel = Math.Max(2, Environment.ProcessorCount);
-
-        _index = capacityHint > 0
-            ? new ConcurrentDictionary<T, long>(concurrencyLevel, capacityHint, comparer)
-            : new ConcurrentDictionary<T, long>(concurrencyLevel, 31, comparer);
+        _capacity = capacityHint > 0 ? capacityHint : 31;
+        _comparer = comparer;
 
         _timer = new PeriodicTimer(rotationInterval);
         _pump = Pump();
     }
 
-    public int Count => _index.Count;
+    public int Count => _index?.Count ?? 0;
 
     public IEnumerable<T> Values
     {
         get
         {
-            foreach (var entry in _index)
+            ConcurrentDictionary<T, long>? index = _index;
+            if (index is null)
+                yield break;
+
+            foreach (var entry in index)
                 yield return entry.Key;
         }
     }
@@ -68,17 +70,21 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
         ThrowIfDisposed();
 
         // Repeated hits in the current slice need no queue mutation.
-        bool found = _index.TryGetValue(value, out long observed);
+        ConcurrentDictionary<T, long>? index = _index;
+        long observed = 0;
+        bool found = index is not null && index.TryGetValue(value, out observed);
         if (found && observed == _currentBucketId.Read())
             return false;
 
-        lock (_rotationGate)
+        lock (_buckets)
         {
+            // The private bucket array guards rotation and first publication.
+            index ??= _index ??= new ConcurrentDictionary<T, long>(Math.Max(2, Environment.ProcessorCount), _capacity, _comparer);
             long currentId = _currentBucketId.Read();
             bool added;
             while (true)
             {
-                if (!found && _index.TryAdd(value, currentId))
+                if (!found && index.TryAdd(value, currentId))
                 {
                     added = true;
                     break;
@@ -87,14 +93,14 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
                 if (found && observed == currentId)
                     return false;
 
-                if (found && _index.TryUpdate(value, currentId, observed))
+                if (found && index.TryUpdate(value, currentId, observed))
                 {
                     added = false;
                     break;
                 }
 
                 // Another writer or the expiry pump changed the observed entry.
-                found = _index.TryGetValue(value, out observed);
+                found = index.TryGetValue(value, out observed);
             }
 
             int slot = (int)(currentId % _bucketCount);
@@ -107,7 +113,14 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
     {
         ThrowIfDisposed();
 
-        if (!_index.TryGetValue(value, out long lastId))
+        ConcurrentDictionary<T, long>? index = _index;
+        if (index is null)
+        {
+            ArgumentNullException.ThrowIfNull(value, "key");
+            return false;
+        }
+
+        if (!index.TryGetValue(value, out long lastId))
             return false;
 
         long currentId = _currentBucketId.Read();
@@ -117,10 +130,17 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
     public bool TryRemove(T value)
     {
         ThrowIfDisposed();
-        return _index.ContainsKey(value) && _index.TryRemove(value, out _);
+        ConcurrentDictionary<T, long>? index = _index;
+        if (index is null)
+        {
+            ArgumentNullException.ThrowIfNull(value, "key");
+            return false;
+        }
+
+        return index.ContainsKey(value) && index.TryRemove(value, out _);
     }
 
-    public T[] ToArray() => _index.Keys.ToArray();
+    public T[] ToArray() => _index?.Keys.ToArray() ?? Array.Empty<T>();
 
     private async Task Pump()
     {
@@ -132,7 +152,7 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
     {
         Queue<T>? queue;
         long expiring;
-        lock (_rotationGate)
+        lock (_buckets)
         {
             // Detach the old queue before a writer can publish into the reused slot.
             long current = _currentBucketId.Increment();
@@ -146,10 +166,11 @@ public sealed class SlidingWindowConcurrentSet<T> : ISlidingWindowConcurrentSet<
         if (queue is null)
             return;
 
+        ConcurrentDictionary<T, long> index = _index!;
         while (queue.TryDequeue(out T? value))
         {
             // Only remove if it still points to the expiring slice.
-            _index.TryRemove(new KeyValuePair<T, long>(value, expiring));
+            index.TryRemove(new KeyValuePair<T, long>(value, expiring));
         }
 
         // Only the timer pump accesses the spare, after all old entries are drained.
